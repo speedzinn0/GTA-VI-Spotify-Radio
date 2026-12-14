@@ -209,7 +209,7 @@ fn crop_spotify_watermark(w: u32, h: u32) -> (u32, u32, u32, u32) {
     if side == 0 { return crop(w, h); }
     let sw = ((w as u64 * SIDE as u64 + side as u64 / 2) / side as u64).max(SIDE as u64) as u32;
     let sh = ((h as u64 * SIDE as u64 + side as u64 / 2) / side as u64).max(SIDE as u64) as u32;
-    let x = ((margin as u64 * sw as u64 + w as u64 / 2) / w as u64).min(sw - SIDE) as u32;
+    let x = ((margin as u64 * sw as u64 + w as u64 / 2) / w as u64).min((sw - SIDE) as u64) as u32;
     (sw, sh, x, 0)
 }
 

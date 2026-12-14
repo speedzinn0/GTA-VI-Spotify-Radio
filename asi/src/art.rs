@@ -137,7 +137,16 @@ fn decode(stream: &IRandomAccessStream, opaque: bool) -> windows::core::Result<O
     let (w, h) = (dec.PixelWidth()?, dec.PixelHeight()?);
     // a strip (wider than 4:1) is no cover; its scaled size would also be huge
     if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE || w.max(h) > 4 * w.min(h) { return Ok(None); }
-    let (sw, sh, x, y) = crop(w, h);
+    let Some(px) = decode_with(&dec, crop(w, h), opaque)? else { return Ok(None) };
+    if opaque && w == h && w >= 100 && has_spotify_watermark(&px) {
+        stream.Seek(0)?;
+        let dec2 = BitmapDecoder::CreateAsync(stream)?.join()?;
+        return decode_with(&dec2, crop_spotify_watermark(w, h), opaque);
+    }
+    Ok(Some(px))
+}
+
+fn decode_with(dec: &BitmapDecoder, (sw, sh, x, y): (u32, u32, u32, u32), opaque: bool) -> windows::core::Result<Option<Vec<u8>>> {
     let t = BitmapTransform::new()?;
     t.SetScaledWidth(sw)?;
     t.SetScaledHeight(sh)?;
@@ -150,6 +159,58 @@ fn decode(stream: &IRandomAccessStream, opaque: bool) -> windows::core::Result<O
     let mut px = data.to_vec();
     if opaque { for a in px.iter_mut().skip(3).step_by(4) { *a = 255; } } // album covers stay opaque
     Ok(Some(px))
+}
+
+fn pixel_rgb(px: &[u8], x: u32, y: u32) -> (u8, u8, u8) {
+    let i = ((y * SIDE + x) * 4) as usize;
+    (px[i], px[i + 1], px[i + 2])
+}
+
+fn is_dark(px: &[u8], x: u32, y: u32) -> bool {
+    let (r, g, b) = pixel_rgb(px, x, y);
+    r <= 18 && g <= 18 && b <= 18
+}
+
+fn is_bright(px: &[u8], x: u32, y: u32) -> bool {
+    let (r, g, b) = pixel_rgb(px, x, y);
+    r >= 120 || g >= 120 || b >= 120
+}
+
+/// Detect Spotify desktop's Windows media thumbnail frame: black sidebars plus a black bottom bar with a bright logo.
+fn has_spotify_watermark(px: &[u8]) -> bool {
+    if px.len() != crate::icon::PIXELS { return false; }
+    let dark_ratio = |xs: std::ops::Range<u32>, ys: std::ops::Range<u32>, step: usize, min_pct: usize| -> bool {
+        let (mut dark, mut total) = (0usize, 0usize);
+        for y in ys.step_by(step) {
+            for x in xs.clone().step_by(step) {
+                total += 1;
+                if is_dark(px, x, y) { dark += 1; }
+            }
+        }
+        total > 0 && dark * 100 >= total * min_pct
+    };
+    if !dark_ratio(0..27, 0..200, 2, 97) || !dark_ratio(229..256, 0..200, 2, 97) { return false; }
+    if !dark_ratio(0..40, 204..256, 2, 95) || !dark_ratio(216..256, 204..256, 2, 95) { return false; }
+    let (mut dark, mut bright, mut total) = (0usize, 0usize, 0usize);
+    for y in 206..252 {
+        for x in 56..200 {
+            total += 1;
+            if is_dark(px, x, y) { dark += 1; }
+            if is_bright(px, x, y) { bright += 1; }
+        }
+    }
+    total > 0 && dark * 100 >= total * 50 && bright >= 20
+}
+
+/// Crop the inner album art square out of Spotify's 300x300 SMTC layout (side margins ~34 px, top 0 px).
+fn crop_spotify_watermark(w: u32, h: u32) -> (u32, u32, u32, u32) {
+    let margin = ((w as u64 * 34 + 150) / 300) as u32;
+    let side = w.saturating_sub(2 * margin);
+    if side == 0 { return crop(w, h); }
+    let sw = ((w as u64 * SIDE as u64 + side as u64 / 2) / side as u64).max(SIDE as u64) as u32;
+    let sh = ((h as u64 * SIDE as u64 + side as u64 / 2) / side as u64).max(SIDE as u64) as u32;
+    let x = ((margin as u64 * sw as u64 + w as u64 / 2) / w as u64).min(sw - SIDE) as u32;
+    (sw, sh, x, 0)
 }
 
 /// Scale (w, h) so the short side is SIDE, and the middle SIDE x SIDE square of that: (scaled w, scaled h, x, y).
@@ -201,6 +262,57 @@ mod tests {
         let mut b = a.clone(); b[0] = 1;
         assert_ne!(hash(&a), hash(&b));
         assert_eq!(hash(&a), hash(&a.clone()));
+    }
+
+    #[test]
+    fn detects_spotify_watermark() {
+        let set = |px: &mut [u8], x: u32, y: u32, r: u8, g: u8, b: u8| {
+            let i = ((y * SIDE + x) * 4) as usize;
+            px[i] = r; px[i + 1] = g; px[i + 2] = b; px[i + 3] = 255;
+        };
+        let mut framed = vec![255u8; crate::icon::PIXELS];
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                if x < 28 || x >= 228 || y >= 200 {
+                    set(&mut framed, x, y, 0, 0, 0);
+                } else {
+                    set(&mut framed, x, y, 180, 120, 60);
+                }
+            }
+        }
+        for y in 220..235 {
+            for x in 100..156 {
+                set(&mut framed, x, y, 255, 255, 255);
+            }
+        }
+        assert!(has_spotify_watermark(&framed));
+
+        let mut black_with_logo = vec![0u8; crate::icon::PIXELS];
+        for i in black_with_logo.iter_mut().skip(3).step_by(4) { *i = 255; }
+        for y in 220..235 {
+            for x in 100..156 {
+                set(&mut black_with_logo, x, y, 240, 240, 240);
+            }
+        }
+        assert!(has_spotify_watermark(&black_with_logo));
+
+        let mut clean = vec![255u8; crate::icon::PIXELS];
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                set(&mut clean, x, y, 180, 120, 60);
+            }
+        }
+        assert!(!has_spotify_watermark(&clean));
+
+        let mut all_black = vec![0u8; crate::icon::PIXELS];
+        for i in all_black.iter_mut().skip(3).step_by(4) { *i = 255; }
+        assert!(!has_spotify_watermark(&all_black));
+    }
+
+    #[test]
+    fn crops_spotify_watermark() {
+        assert_eq!(crop_spotify_watermark(300, 300), (331, 331, 38, 0));
+        assert_eq!(crop_spotify_watermark(600, 600), (331, 331, 38, 0));
     }
 }
 

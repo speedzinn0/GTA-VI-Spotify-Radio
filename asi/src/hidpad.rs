@@ -1,16 +1,15 @@
-//! A DualSense (or DualSense Edge) read straight from its HID device, for the controller skip (pad.rs). Vodka reads
-//! these pads itself over HID and never lists them through XInput (a DualSense is not an XInput device), so XInput
+//! A DualSense, DualSense Edge, or DualShock 4 read straight from its HID device, for the controller skip (pad.rs).
+//! Vodka reads these pads itself over HID and never lists them through XInput (they are not XInput devices), so XInput
 //! sees no controller there and the skip never fired. The device is opened a second time here, read-only and shared
 //! (vodka opens it read/write, shared, and every open handle has its own queue of input reports, so this takes no
 //! report away from the game), and each input report is reduced to the three buttons the skip uses, D-pad left,
 //! Circle and Square, in XInput's button layout, so pad.rs treats them like any pad's.
-//! Report layout (Linux hid-playstation's dualsense_input_report; vodka's parser agrees): the first button byte holds
-//! the D-pad hat in its low nibble (0 up, clockwise, 8 centred) and Square 0x10, Cross 0x20, Circle 0x40, Triangle
-//! 0x80. It sits at byte 8 of the USB report 0x01 (64 bytes) and at byte 9 of the Bluetooth report 0x31 (78 bytes), at
-//! byte 5 of the short Bluetooth 0x01 a pad sends until it is asked for full reports. The unit tests are built from that
-//! documented layout; checking it against a real pad is what the ignored `live_dualsense` test is for (it opens the
-//! pad and prints what the three buttons do), and the Bluetooth layouts have not been tried on a pad at all.
-//! DualShock 4s are not read.
+//! Report layout (Linux hid-playstation; vodka's parser agrees): the first button byte holds the D-pad hat in its low
+//! nibble (0 up, clockwise, 8 centred) and Square 0x10, Cross 0x20, Circle 0x40, Triangle 0x80.
+//! - DualSense: byte 8 of USB report 0x01 (64 bytes), byte 9 of Bluetooth report 0x31 (78 bytes), byte 5 of short
+//!   Bluetooth 0x01.
+//! - DualShock 4: byte 5 of USB report 0x01 (64 bytes), byte 7 of Bluetooth report 0x11 (78 bytes), byte 5 of short
+//!   Bluetooth 0x01.
 use crate::log;
 use crate::pad::{B, DPAD_LEFT, X};
 use std::mem::ManuallyDrop;
@@ -27,20 +26,42 @@ const HIDP_STATUS_SUCCESS: i32 = 0x0011_0000;
 const PAGE_GENERIC_DESKTOP: u16 = 1;
 const USAGE_GAMEPAD: u16 = 5;
 
-/// `Some(bluetooth)` when the device path names a DualSense or DualSense Edge: `vid_054c&pid_0ce6` on USB,
-/// `vid&0002054c_pid&0ce6` on Bluetooth (0df2 is the Edge).
-fn classify(path: &str) -> Option<bool> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind { DualSense, DualShock4 }
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self { Kind::DualSense => "DualSense", Kind::DualShock4 => "DualShock 4" }
+    }
+}
+
+/// `Some((kind, bluetooth))` when the device path names a supported Sony HID controller (`vid_054c` on USB,
+/// `vid&0002054c` on Bluetooth).
+fn classify(path: &str) -> Option<(Kind, bool)> {
     let p = path.to_ascii_lowercase();
     let (bluetooth, rest) = if let Some(i) = p.find("vid_054c") { (false, &p[i + 8..]) }
         else if let Some(i) = p.find("vid&0002054c") { (true, &p[i + 12..]) }
         else { return None };
     let j = rest.find("pid_").or_else(|| rest.find("pid&"))?;
-    matches!(rest.get(j + 4..j + 8)?, "0ce6" | "0df2").then_some(bluetooth)
+    let kind = match rest.get(j + 4..j + 8)? {
+        "0ce6" | "0df2" => Kind::DualSense,
+        "05c4" | "09cc" | "0ba0" => Kind::DualShock4,
+        _ => return None,
+    };
+    Some((kind, bluetooth))
 }
 
 /// D-pad left, Circle and Square of one input report, in XInput's layout; None for a report of another kind.
-fn buttons(bluetooth: bool, report: &[u8]) -> Option<u16> {
-    let at = match (*report.first()?, bluetooth) { (0x01, false) => 8, (0x31, true) => 9, (0x01, true) => 5, _ => return None };
+fn buttons(kind: Kind, bluetooth: bool, report: &[u8]) -> Option<u16> {
+    let at = match (kind, *report.first()?, bluetooth) {
+        (Kind::DualSense, 0x01, false) => 8,
+        (Kind::DualSense, 0x31, true) => 9,
+        (Kind::DualSense, 0x01, true) => 5,
+        (Kind::DualShock4, 0x01, false) => 5,
+        (Kind::DualShock4, 0x11, true) => 7,
+        (Kind::DualShock4, 0x01, true) => 5,
+        _ => return None,
+    };
     let b = *report.get(at)?;
     let mut x = 0u16;
     if matches!(b & 0x0f, 5..=7) { x |= DPAD_LEFT; } // left, with either diagonal (as XInput sets it)
@@ -52,6 +73,7 @@ fn buttons(bluetooth: bool, report: &[u8]) -> Option<u16> {
 pub struct Hid {
     handle: HANDLE,
     event: HANDLE,
+    kind: Kind,
     bluetooth: bool,
     // the driver writes into these while a read is pending: they are only freed once it is known to be over
     ov: ManuallyDrop<Box<OVERLAPPED>>,
@@ -64,12 +86,16 @@ pub struct Hid {
 }
 
 impl Hid {
-    /// `Ok(None)`: no DualSense is connected. `Err`: one is, and could not be opened.
+    /// `Ok(None)`: no supported PlayStation HID pad is connected. `Err`: one is, and could not be opened.
     pub fn open() -> Result<Option<Hid>, String> {
+        let mut candidates: Vec<(String, Kind, bool)> = device_paths()
+            .into_iter()
+            .filter_map(|path| classify(&path).map(|(kind, bluetooth)| (path, kind, bluetooth)))
+            .collect();
+        candidates.sort_by_key(|(_, _, bluetooth)| *bluetooth);
         let mut found = Ok(None);
-        for path in device_paths() {
-            let Some(bluetooth) = classify(&path) else { continue };
-            match unsafe { Hid::open_path(&path, bluetooth) } {
+        for (path, kind, bluetooth) in candidates {
+            match unsafe { Hid::open_path(&path, kind, bluetooth) } {
                 Ok(Some(h)) => return Ok(Some(h)),
                 Ok(None) => {}
                 Err(e) => found = Err(e),
@@ -78,7 +104,7 @@ impl Hid {
         found
     }
 
-    unsafe fn open_path(path: &str, bluetooth: bool) -> Result<Option<Hid>, String> {
+    unsafe fn open_path(path: &str, kind: Kind, bluetooth: bool) -> Result<Option<Hid>, String> {
         let w: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
         let handle = CreateFileW(w.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING,
                                  FILE_FLAG_OVERLAPPED, std::ptr::null_mut());
@@ -96,8 +122,8 @@ impl Hid {
         let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
         if event.is_null() { CloseHandle(handle); return Err("CreateEventW failed".into()); }
         let len = usize::from(caps.InputReportByteLength);
-        log(&format!("pad: DualSense found over HID ({}, input reports of {len} bytes)", if bluetooth { "Bluetooth" } else { "USB" }));
-        Ok(Some(Hid { handle, event, bluetooth, ov: ManuallyDrop::new(Box::new(std::mem::zeroed())),
+        log(&format!("pad: {} found over HID ({}, input reports of {len} bytes)", kind.name(), if bluetooth { "Bluetooth" } else { "USB" }));
+        Ok(Some(Hid { handle, event, kind, bluetooth, ov: ManuallyDrop::new(Box::new(std::mem::zeroed())),
                       buf: ManuallyDrop::new(vec![0u8; len]), pending: false, reports: 0,
                       #[cfg(test)] last: [0; 16] }))
     }
@@ -130,7 +156,7 @@ impl Hid {
                 let report = &self.buf[..(n as usize).min(self.buf.len())];
                 #[cfg(test)]
                 { let k = report.len().min(self.last.len()); self.last[..k].copy_from_slice(&report[..k]); }
-                if let Some(b) = buttons(self.bluetooth, report) { latest = Some(b); }
+                if let Some(b) = buttons(self.kind, self.bluetooth, report) { latest = Some(b); }
             }
         }
         Ok(latest)
@@ -184,12 +210,18 @@ mod tests {
         let usb = r"\\?\hid#vid_054c&pid_0ce6&mi_03#8&1&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
         let edge = r"\\?\HID#VID_054C&PID_0DF2&MI_03#7&1&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
         let bt = r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&0ce6#a&1b8aaa7&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
-        let ds4 = r"\\?\hid#vid_054c&pid_09cc&mi_03#8&1&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let ds4_v2 = r"\\?\hid#vid_054c&pid_09cc&mi_03#8&1&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let ds4_v1 = r"\\?\hid#vid_054c&pid_05c4&mi_03#8&1&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let ds4_dongle = r"\\?\hid#vid_054c&pid_0ba0&mi_03#8&1&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let ds4_bt = r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&09cc#7&1b5db5#0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
         let xbox = r"\\?\hid#vid_045e&pid_0b12&ig_00#8&1&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
-        assert_eq!(classify(usb), Some(false));
-        assert_eq!(classify(edge), Some(false));
-        assert_eq!(classify(bt), Some(true));
-        assert_eq!(classify(ds4), None);
+        assert_eq!(classify(usb), Some((Kind::DualSense, false)));
+        assert_eq!(classify(edge), Some((Kind::DualSense, false)));
+        assert_eq!(classify(bt), Some((Kind::DualSense, true)));
+        assert_eq!(classify(ds4_v2), Some((Kind::DualShock4, false)));
+        assert_eq!(classify(ds4_v1), Some((Kind::DualShock4, false)));
+        assert_eq!(classify(ds4_dongle), Some((Kind::DualShock4, false)));
+        assert_eq!(classify(ds4_bt), Some((Kind::DualShock4, true)));
         assert_eq!(classify(xbox), None);
         assert_eq!(classify("vid_054c"), None);
     }
@@ -198,27 +230,48 @@ mod tests {
 
     #[test]
     fn reads_the_three_buttons_from_a_usb_report() {
-        assert_eq!(buttons(false, &usb(0x08)), Some(0));                       // hat centred, nothing pressed
-        assert_eq!(buttons(false, &usb(0x06)), Some(DPAD_LEFT));               // left
-        assert_eq!(buttons(false, &usb(0x05)), Some(DPAD_LEFT));               // down-left
-        assert_eq!(buttons(false, &usb(0x07)), Some(DPAD_LEFT));               // up-left
-        assert_eq!(buttons(false, &usb(0x02)), Some(0));                       // right
-        assert_eq!(buttons(false, &usb(0x06 | 0x40)), Some(DPAD_LEFT | B));    // left + Circle
-        assert_eq!(buttons(false, &usb(0x06 | 0x10)), Some(DPAD_LEFT | X));    // left + Square
-        assert_eq!(buttons(false, &usb(0x08 | 0x20 | 0x80)), Some(0));         // Cross and Triangle are not used
+        assert_eq!(buttons(Kind::DualSense, false, &usb(0x08)), Some(0));                       // hat centred, nothing pressed
+        assert_eq!(buttons(Kind::DualSense, false, &usb(0x06)), Some(DPAD_LEFT));               // left
+        assert_eq!(buttons(Kind::DualSense, false, &usb(0x05)), Some(DPAD_LEFT));               // down-left
+        assert_eq!(buttons(Kind::DualSense, false, &usb(0x07)), Some(DPAD_LEFT));               // up-left
+        assert_eq!(buttons(Kind::DualSense, false, &usb(0x02)), Some(0));                       // right
+        assert_eq!(buttons(Kind::DualSense, false, &usb(0x06 | 0x40)), Some(DPAD_LEFT | B));    // left + Circle
+        assert_eq!(buttons(Kind::DualSense, false, &usb(0x06 | 0x10)), Some(DPAD_LEFT | X));    // left + Square
+        assert_eq!(buttons(Kind::DualSense, false, &usb(0x08 | 0x20 | 0x80)), Some(0));         // Cross and Triangle are not used
     }
 
     #[test]
     fn reads_bluetooth_reports_and_ignores_others() {
         let mut full = vec![0u8; 78]; full[0] = 0x31; full[9] = 0x06 | 0x40;
-        assert_eq!(buttons(true, &full), Some(DPAD_LEFT | B));
+        assert_eq!(buttons(Kind::DualSense, true, &full), Some(DPAD_LEFT | B));
         let mut short = vec![0u8; 10]; short[0] = 0x01; short[5] = 0x06 | 0x10;
-        assert_eq!(buttons(true, &short), Some(DPAD_LEFT | X));
-        assert_eq!(buttons(true, &usb(0x06)[..4]), None);                      // too short
-        assert_eq!(buttons(false, &full), None);                               // 0x31 is not a USB report
+        assert_eq!(buttons(Kind::DualSense, true, &short), Some(DPAD_LEFT | X));
+        assert_eq!(buttons(Kind::DualSense, true, &usb(0x06)[..4]), None);                      // too short
+        assert_eq!(buttons(Kind::DualSense, false, &full), None);                               // 0x31 is not a USB report
+        let mut ds4_bt = vec![0u8; 78]; ds4_bt[0] = 0x11; ds4_bt[7] = 0x06;
+        assert_eq!(buttons(Kind::DualSense, true, &ds4_bt), None);                              // 0x11 is not DualSense
         let mut other = usb(0x06); other[0] = 0x05;
-        assert_eq!(buttons(false, &other), None);
-        assert_eq!(buttons(false, &[]), None);
+        assert_eq!(buttons(Kind::DualSense, false, &other), None);
+        assert_eq!(buttons(Kind::DualSense, false, &[]), None);
+    }
+
+    #[test]
+    fn reads_dualshock4_usb_and_bluetooth_reports() {
+        let mut ds4_usb = vec![0u8; 64]; ds4_usb[0] = 0x01; ds4_usb[5] = 0x06 | 0x40;
+        assert_eq!(buttons(Kind::DualShock4, false, &ds4_usb), Some(DPAD_LEFT | B));
+        ds4_usb[5] = 0x08;
+        assert_eq!(buttons(Kind::DualShock4, false, &ds4_usb), Some(0));
+
+        let mut ds4_bt = vec![0u8; 78]; ds4_bt[0] = 0x11; ds4_bt[7] = 0x06 | 0x10;
+        assert_eq!(buttons(Kind::DualShock4, true, &ds4_bt), Some(DPAD_LEFT | X));
+
+        let mut ds4_bt_short = vec![0u8; 10]; ds4_bt_short[0] = 0x01; ds4_bt_short[5] = 0x05 | 0x40;
+        assert_eq!(buttons(Kind::DualShock4, true, &ds4_bt_short), Some(DPAD_LEFT | B));
+
+        let mut ds_bt = vec![0u8; 78]; ds_bt[0] = 0x31; ds_bt[9] = 0x06 | 0x40;
+        assert_eq!(buttons(Kind::DualShock4, true, &ds_bt), None);
+        assert_eq!(buttons(Kind::DualShock4, false, &ds4_usb[..5]), None);
+        assert_eq!(buttons(Kind::DualShock4, true, &ds4_bt[..7]), None);
     }
 
     /// Reads the real pad for 30 s and prints each change of the three buttons (D-pad left, Circle, Square) with the
@@ -228,7 +281,7 @@ mod tests {
     #[ignore = "needs a DualSense connected and someone pressing its buttons"]
     fn live_dualsense() {
         let mut h = Hid::open().expect("open failed").expect("no DualSense connected");
-        println!("opened a DualSense ({}), reading for 30 s: press buttons now", if h.bluetooth { "Bluetooth" } else { "USB" });
+        println!("opened a {} ({}), reading for 30 s: press buttons now", h.kind.name(), if h.bluetooth { "Bluetooth" } else { "USB" });
         let t0 = std::time::Instant::now();
         let (mut last, mut last_raw) = (u16::MAX, [0xffu8; 3]);
         while t0.elapsed() < Duration::from_secs(30) {
